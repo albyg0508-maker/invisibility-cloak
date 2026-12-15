@@ -1,0 +1,282 @@
+"""
+Invisibility Cloak (OpenCV)
+===========================
+Wear a cloth of the chosen colour and it disappears: the cloth area is
+replaced by the background behind you.
+
+Install:   pip install opencv-python numpy
+Run:       python invisibility_cloak.py
+           python invisibility_cloak.py --camera 1 --bg-dir my_backgrounds
+
+Steps:
+ 1. Start the program and step OUT of the camera view. It records the empty
+    background for about 3 seconds.
+ 2. Step back in, holding / wearing a cloth in the selected cloak colour.
+
+Keys:
+    b  re-capture the background (step out of the frame first)
+    c  change cloak colour   (red, green, blue, yellow, purple, orange)
+    n  change background mode (real background, blur, solid colour, image)
+    s  change the solid colour (used in 'solid colour' mode)
+    i  next image from the backgrounds folder (used in 'image' mode)
+    p  take a photo (saved in ./output)
+    r  start / stop video recording (saved in ./output)
+    m  mirror on / off
+    h  show / hide on-screen help
+    q  or ESC  quit
+"""
+
+import argparse
+import os
+import time
+from datetime import datetime
+
+import cv2
+import numpy as np
+
+# --------------------------------------------------------------------------
+# Cloak colours, defined as HSV ranges (OpenCV hue is 0-179).
+# Red wraps around the hue circle, so it needs two ranges.
+# --------------------------------------------------------------------------
+CLOAK_COLORS = {
+    "red": [((0, 120, 70), (10, 255, 255)), ((170, 120, 70), (179, 255, 255))],
+    "green": [((36, 70, 50), (85, 255, 255))],
+    "blue": [((95, 120, 50), (130, 255, 255))],
+    "yellow": [((20, 100, 100), (35, 255, 255))],
+    "purple": [((131, 60, 50), (160, 255, 255))],
+    "orange": [((11, 150, 100), (19, 255, 255))],
+}
+COLOR_NAMES = list(CLOAK_COLORS.keys())
+
+# Solid background colours in BGR
+SOLID_COLORS = {
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+    "green screen": (0, 177, 64),
+    "blue": (200, 90, 20),
+    "pink": (180, 105, 255),
+}
+SOLID_NAMES = list(SOLID_COLORS.keys())
+
+BG_MODES = ["real background", "blur", "solid colour", "image"]
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+
+
+def load_background_images(folder, size):
+    """Load and resize every image in `folder` to the frame size (w, h)."""
+    images, names = [], []
+    if not os.path.isdir(folder):
+        return images, names
+    for fname in sorted(os.listdir(folder)):
+        if fname.lower().endswith(IMAGE_EXTS):
+            img = cv2.imread(os.path.join(folder, fname))
+            if img is not None:
+                images.append(cv2.resize(img, size))
+                names.append(fname)
+    return images, names
+
+
+def capture_background(cap, mirror, seconds=3.0):
+    """Average many frames of the empty scene to get a clean background."""
+    frames = []
+    start = time.time()
+    while time.time() - start < seconds:
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        if mirror:
+            frame = cv2.flip(frame, 1)
+        remaining = max(0.0, seconds - (time.time() - start))
+        preview = frame.copy()
+        cv2.putText(preview, f"Step out of the frame... {remaining:.1f}s",
+                    (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+        cv2.imshow("Invisibility Cloak", preview)
+        cv2.waitKey(1)
+        frames.append(frame.astype(np.float32))
+    if not frames:
+        raise RuntimeError("Could not read any frames from the camera.")
+    return np.mean(frames, axis=0).astype(np.uint8)
+
+
+def build_cloak_mask(frame, color_name):
+    """Return a clean binary mask (255 = cloak) for the chosen colour."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+    for lower, upper in CLOAK_COLORS[color_name]:
+        mask |= cv2.inRange(hsv, np.array(lower), np.array(upper))
+
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    mask = cv2.dilate(mask, kernel, iterations=1)
+    return cv2.GaussianBlur(mask, (7, 7), 0)  # soft edges
+
+
+def make_fill(mode, real_bg, frame_size, solid_idx, images, image_idx):
+    """Build the picture that shows through the cloak."""
+    w, h = frame_size
+    if mode == "real background":
+        return real_bg
+    if mode == "blur":
+        return cv2.GaussianBlur(real_bg, (51, 51), 0)
+    if mode == "solid colour":
+        fill = np.zeros((h, w, 3), dtype=np.uint8)
+        fill[:] = SOLID_COLORS[SOLID_NAMES[solid_idx]]
+        return fill
+    if mode == "image" and images:
+        return images[image_idx]
+    return real_bg  # fallback if no images available
+
+
+def apply_cloak(frame, fill, mask):
+    """Blend: cloak area <- fill, everything else <- live frame."""
+    alpha = (mask.astype(np.float32) / 255.0)[..., None]
+    out = frame.astype(np.float32) * (1 - alpha) + fill.astype(np.float32) * alpha
+    return out.astype(np.uint8)
+
+
+def draw_hud(img, lines, recording):
+    y = 25
+    for line in lines:
+        cv2.putText(img, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(img, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+        y += 22
+    if recording:
+        h, w = img.shape[:2]
+        cv2.circle(img, (w - 30, 30), 10, (0, 0, 255), -1)
+        cv2.putText(img, "REC", (w - 80, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    (0, 0, 255), 2, cv2.LINE_AA)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Invisibility cloak with OpenCV")
+    parser.add_argument("--camera", type=int, default=0, help="camera index")
+    parser.add_argument("--bg-dir", default="backgrounds",
+                        help="folder with background images for 'image' mode")
+    parser.add_argument("--out-dir", default="output",
+                        help="folder for photos and recordings")
+    parser.add_argument("--width", type=int, default=960)
+    parser.add_argument("--height", type=int, default=540)
+    args = parser.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    cap = cv2.VideoCapture(args.camera)
+    if not cap.isOpened():
+        raise SystemExit("Cannot open the camera. Try --camera 1.")
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+
+    ok, test = cap.read()
+    if not ok:
+        raise SystemExit("Camera opened but no frames could be read.")
+    h, w = test.shape[:2]
+    frame_size = (w, h)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps < 5 or fps > 60:
+        fps = 20.0
+
+    mirror = True
+    color_idx = 0
+    mode_idx = 0
+    solid_idx = 0
+    image_idx = 0
+    show_help = True
+    writer = None
+
+    images, image_names = load_background_images(args.bg_dir, frame_size)
+    if not images:
+        print(f"[info] No images found in '{args.bg_dir}/'. "
+              f"Put .jpg/.png files there to use 'image' mode.")
+
+    background = capture_background(cap, mirror)
+
+    print(__doc__)
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if mirror:
+            frame = cv2.flip(frame, 1)
+
+        color_name = COLOR_NAMES[color_idx]
+        mode = BG_MODES[mode_idx]
+
+        mask = build_cloak_mask(frame, color_name)
+        fill = make_fill(mode, background, frame_size, solid_idx, images, image_idx)
+        result = apply_cloak(frame, fill, mask)
+
+        # Clean copy (no HUD) is what we save / record.
+        clean = result.copy()
+
+        if show_help:
+            extra = ""
+            if mode == "solid colour":
+                extra = f" ({SOLID_NAMES[solid_idx]})"
+            elif mode == "image" and image_names:
+                extra = f" ({image_names[image_idx]})"
+            draw_hud(result, [
+                f"Cloak colour: {color_name}   [c]",
+                f"Background: {mode}{extra}   [n / s / i]",
+                "Photo [p]   Record [r]   Recapture bg [b]",
+                "Mirror [m]   Hide help [h]   Quit [q]",
+            ], writer is not None)
+        elif writer is not None:
+            draw_hud(result, [], True)
+
+        cv2.imshow("Invisibility Cloak", result)
+
+        if writer is not None:
+            writer.write(clean)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            break
+        elif key == ord("c"):
+            color_idx = (color_idx + 1) % len(COLOR_NAMES)
+        elif key == ord("n"):
+            mode_idx = (mode_idx + 1) % len(BG_MODES)
+        elif key == ord("s"):
+            solid_idx = (solid_idx + 1) % len(SOLID_NAMES)
+            mode_idx = BG_MODES.index("solid colour")
+        elif key == ord("i"):
+            if images:
+                image_idx = (image_idx + 1) % len(images)
+                mode_idx = BG_MODES.index("image")
+        elif key == ord("b"):
+            background = capture_background(cap, mirror)
+        elif key == ord("m"):
+            mirror = not mirror
+            background = capture_background(cap, mirror)
+        elif key == ord("h"):
+            show_help = not show_help
+        elif key == ord("p"):
+            path = os.path.join(
+                args.out_dir, f"photo_{datetime.now():%Y%m%d_%H%M%S}.jpg")
+            cv2.imwrite(path, clean)
+            print(f"[photo] saved {path}")
+        elif key == ord("r"):
+            if writer is None:
+                path = os.path.join(
+                    args.out_dir, f"video_{datetime.now():%Y%m%d_%H%M%S}.mp4")
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(path, fourcc, fps, frame_size)
+                print(f"[record] started -> {path}")
+            else:
+                writer.release()
+                writer = None
+                print("[record] stopped")
+
+    if writer is not None:
+        writer.release()
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
